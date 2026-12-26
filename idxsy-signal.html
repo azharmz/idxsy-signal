@@ -622,7 +622,10 @@ async function clearSavedData(){
   try{
     if (sb){
       const { data: { session } } = await sb.auth.getSession();
-      if (session){ await sb.from('trades_data').delete().eq('user_id', session.user.id); }
+      if (session){
+        await sb.from('trades_data_trades').delete().eq('user_id', session.user.id);
+        await sb.from('trades_data').delete().eq('user_id', session.user.id);
+      }
     }
   } catch(err){ console.warn('Gagal menghapus data cloud:', err); }
   STATE = { signals:[], results:[], regimes:[], others:[], trades:[], filtered:[], page:1, pageSize:25, filename:'', sort:{key:'date',dir:-1} };
@@ -753,12 +756,17 @@ async function saveStateToSupabase(){
     const { data: { session } } = await sb.auth.getSession();
     if (!session){ updateSyncBadge('offline','Belum login'); return; }
     updateSyncBadge('syncing');
+    const updatedAt = new Date().toISOString();
     const payload = { signals:STATE.signals, results:STATE.results, regimes:STATE.regimes,
-                       others:STATE.others, trades:STATE.trades, filename:STATE.filename, lastXlsxRows:STATE.lastXlsxRows };
+                       others:STATE.others, filename:STATE.filename, lastXlsxRows:STATE.lastXlsxRows };
     const { error } = await sb.from('trades_data').upsert({
-      user_id: session.user.id, payload, updated_at: new Date().toISOString()
+      user_id: session.user.id, payload, updated_at: updatedAt
     });
-    if (error){ console.warn('Gagal sync ke cloud:', error.message); updateSyncBadge('error'); return; }
+    if (error) throw error;
+    const { error: tradesError } = await sb.from('trades_data_trades').upsert({
+      user_id: session.user.id, trades: STATE.trades, updated_at: updatedAt
+    });
+    if (tradesError) throw tradesError;
     updateSyncBadge('ok');
   } catch(err){ console.warn('Gagal sync ke cloud:', err); updateSyncBadge('error'); }
 }
@@ -785,10 +793,14 @@ async function checkAndSyncFromCloud(localSavedAt){
     updateSyncBadge('loading');
     const { data, error } = await sb.from('trades_data').select('payload, updated_at').eq('user_id', session.user.id).maybeSingle();
     if (error){ console.warn('Gagal ambil data cloud:', error.message); updateSyncBadge('error'); return; }
-    if (!data || !data.payload || !data.payload.trades || !data.payload.trades.length){ updateSyncBadge('offline','Belum ada data cloud'); return; }
+    if (!data || !data.payload || !data.payload.signals || !data.payload.signals.length){ updateSyncBadge('offline','Belum ada data cloud'); return; }
     const p = data.payload;
+    const { data: tradeCache, error: tradeCacheErr } = await sb.from('trades_data_trades')
+      .select('trades').eq('user_id', session.user.id).maybeSingle();
+    if (tradeCacheErr) throw tradeCacheErr;
     STATE.signals=p.signals; STATE.results=p.results; STATE.regimes=p.regimes;
-    STATE.others=p.others; STATE.trades=p.trades; STATE.filename=p.filename; STATE.lastXlsxRows=p.lastXlsxRows||[];
+    STATE.others=p.others; STATE.trades=tradeCache ? (tradeCache.trades || []) : (p.trades || []);
+    STATE.filename=p.filename; STATE.lastXlsxRows=p.lastXlsxRows||[];
     STATE.filtered = STATE.trades.slice();
     renderAll();
     saveStateToDB(); // samakan cache lokal biar next-load gak perlu narik lagi
