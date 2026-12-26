@@ -649,7 +649,10 @@ async function clearSavedData(){
   try{
     if (sb){
       const { data: { session } } = await sb.auth.getSession();
-      if (session){ await sb.from('trades_data').delete().eq('user_id', session.user.id); }
+      if (session){
+        await sb.from('trades_data_trades').delete().eq('user_id', session.user.id);
+        await sb.from('trades_data').delete().eq('user_id', session.user.id);
+      }
     }
   } catch(err){ console.warn('Gagal menghapus data cloud:', err); }
   STATE = { signals:[], results:[], regimes:[], others:[], trades:[], filtered:[], page:1, pageSize:25, filename:'', sort:{key:'date',dir:-1} };
@@ -780,12 +783,17 @@ async function saveStateToSupabase(){
     const { data: { session } } = await sb.auth.getSession();
     if (!session){ updateSyncBadge('offline','Belum login'); return; }
     updateSyncBadge('syncing');
+    const updatedAt = new Date().toISOString();
     const payload = { signals:STATE.signals, results:STATE.results, regimes:STATE.regimes,
-                       others:STATE.others, trades:STATE.trades, filename:STATE.filename, lastXlsxRows:STATE.lastXlsxRows };
+                       others:STATE.others, filename:STATE.filename, lastXlsxRows:STATE.lastXlsxRows };
     const { error } = await sb.from('trades_data').upsert({
-      user_id: session.user.id, payload, updated_at: new Date().toISOString()
+      user_id: session.user.id, payload, updated_at: updatedAt
     });
-    if (error){ console.warn('Gagal sync ke cloud:', error.message); updateSyncBadge('error'); return; }
+    if (error) throw error;
+    const { error: tradesError } = await sb.from('trades_data_trades').upsert({
+      user_id: session.user.id, trades: STATE.trades, updated_at: updatedAt
+    });
+    if (tradesError) throw tradesError;
     updateSyncBadge('ok');
   } catch(err){ console.warn('Gagal sync ke cloud:', err); updateSyncBadge('error'); }
 }
@@ -814,6 +822,10 @@ async function checkAndSyncFromCloud(localSavedAt){
     if (error){ console.warn('Gagal ambil data cloud:', error.message); updateSyncBadge('error'); return; }
     if (!data || !data.payload || !data.payload.signals || !data.payload.signals.length){ updateSyncBadge('offline','Belum ada data cloud'); return; }
     const p = data.payload;
+    const { data: tradeCache, error: tradeCacheErr } = await sb.from('trades_data_trades')
+      .select('trades').eq('user_id', session.user.id).maybeSingle();
+    if (tradeCacheErr) throw tradeCacheErr;
+    const cloudTrades = tradeCache ? (tradeCache.trades || []) : (p.trades || []);
     STATE.signals=p.signals; STATE.results=p.results; STATE.regimes=p.regimes;
     STATE.others=p.others; STATE.filename=p.filename; STATE.lastXlsxRows=p.lastXlsxRows||[];
     // Hitung ulang trades[] dari signals/results yang baru ditarik (BUKAN pakai p.trades
@@ -822,7 +834,7 @@ async function checkAndSyncFromCloud(localSavedAt){
     // ke-refresh di sini, tanpa perlu upload JSON manual lagi. Logic gabung/matching tetap
     // SATU sumber kebenaran (fungsi yang sama dipakai pas upload JSON manual), cuma dipicu di
     // titik yang beda (cloud load, bukan file upload).
-    const prevTrades = p.trades || [];
+    const prevTrades = cloudTrades;
     STATE.trades = matchTrades(STATE.signals, STATE.results);
     STATE.trades = preserveXlsxMergeAcrossJsonUpdate(prevTrades, STATE.trades);
     if (STATE.lastXlsxRows && STATE.lastXlsxRows.length){
@@ -832,7 +844,7 @@ async function checkAndSyncFromCloud(localSavedAt){
     renderAll();
     saveStateToDB(); // samakan cache lokal biar next-load gak perlu narik & hitung ulang lagi
     // PENTING: push juga hasil recompute ini balik ke Supabase (bukan cuma cache lokal).
-    // Tanpa ini, trades_data.payload.trades di DATABASE tetap basi (RUNNING/JSON) walau
+    // Tanpa ini, cache trades terpisah di DATABASE tetap basi (RUNNING/JSON) walau
     // browser ini udah nampilin status final yang benar (TP HIT/SL HIT hasil merge XLSX) --
     // konsumer lain yang baca trades_data LANGSUNG dari database (misal IDXSY Screener,
     // yang share database yang sama) gak akan pernah lihat status yang sudah di-update
